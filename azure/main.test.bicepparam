@@ -1,6 +1,7 @@
 using './main.bicep'
 
-// Test: c4b0a8-test-rg in c4b0a8-test. Deploy and Front Door id lookup: README "The estate".
+// Test: c4b0a8-test-rg in c4b0a8-test. Deployed by .github/workflows/infra.yaml; Front Door id lookup:
+// README "The estate".
 
 param environmentName = 'test'
 param location = 'canadacentral'

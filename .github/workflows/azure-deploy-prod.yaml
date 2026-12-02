@@ -1,5 +1,5 @@
 # Dispatch only, NEVER a `push:` trigger: production deploys a tag verified on staging. Application
-# only; the estate deploys by hand first (README "Deploy").
+# only; `.github/workflows/infra.yaml` deploys the estate first (README "Deploy").
 
 name: Deploy analytics to Azure production
 
