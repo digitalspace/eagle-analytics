@@ -1,8 +1,9 @@
 'use strict';
 
 const assert = require('node:assert');
-const { test } = require('node:test');
+const { test, after } = require('node:test');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
@@ -68,6 +69,62 @@ test('every environment read the param files make is guarded', () => {
 
   assert.deepStrictEqual([...new Set(read)].sort(), [...REQUIRED].sort());
 });
+
+/** The `run:` script of the step with `id: <id>` in infra.yaml, dedented. */
+const stepScript = (id) => {
+  const lines = fs.readFileSync(WORKFLOW, 'utf8').split('\n');
+  const start = lines.findIndex((line, i) => line.trim() === 'run: |' && lines.slice(0, i).some((l) => l.trim() === `id: ${id}`));
+  const indent = lines[start + 1].match(/^ */)[0].length;
+  const end = lines.findIndex((line, i) => i > start && line.trim() !== '' && line.match(/^ */)[0].length < indent);
+  return lines.slice(start + 1, end).map((line) => line.slice(indent)).join('\n');
+};
+
+const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'infra-guard-'));
+after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+
+/** Runs the guard for one event and ref; returns its exit status and the outputs it wrote. */
+const guard = (event, refType, refName, whatIfOnly = '') => {
+  const output = fs.mkdtempSync(path.join(outDir, 'run-')) + '/output';
+  fs.writeFileSync(output, '');
+  const env = { PATH: process.env.PATH, EVENT: event, REF_TYPE: refType, REF_NAME: refName, PR_NUMBER: '7', WHAT_IF_ONLY: whatIfOnly, GITHUB_OUTPUT: output };
+  const result = spawnSync('bash', ['-c', stepScript('pick')], { env, encoding: 'utf8' });
+  const outputs = Object.fromEntries(fs.readFileSync(output, 'utf8').split('\n').filter(Boolean).map((line) => line.split('=')));
+  return { status: result.status, outputs };
+};
+
+// The environment decides which identity logs in: a wrong mapping deploys prod, or applies from a plan run.
+const MAPPED = [
+  ['a pull request', ['pull_request', 'branch', '7/merge'], { env: 'test', environment: 'test-infra-plan', apply: 'false', group: 'infra-pr-7' }],
+  ['a push to main', ['push', 'branch', 'main'], { env: 'test', environment: 'test-infra', apply: 'true', group: 'infra-test' }],
+  ['a run on main', ['workflow_dispatch', 'branch', 'main', 'false'], { env: 'test', environment: 'test-infra', apply: 'true', group: 'infra-test' }],
+  ['a what-if-only run on main', ['workflow_dispatch', 'branch', 'main', 'true'], { env: 'test', environment: 'test-infra-plan', apply: 'false', group: 'infra-test' }],
+  ['a run on a v tag', ['workflow_dispatch', 'tag', 'v1.2.3', 'false'], { env: 'prod', environment: 'prod-infra', apply: 'true', group: 'infra-prod' }],
+  ['a what-if-only run on a v tag', ['workflow_dispatch', 'tag', 'v1.2.3', 'true'], { env: 'prod', environment: 'prod-infra-plan', apply: 'false', group: 'infra-prod' }]
+];
+
+for (const [label, args, expected] of MAPPED) {
+  test(`the guard maps ${label}`, () => {
+    const { status, outputs } = guard(...args);
+
+    assert.strictEqual(status, 0);
+    assert.deepStrictEqual(outputs, expected);
+  });
+}
+
+const REFUSED = [
+  ['a tag without the v prefix', ['workflow_dispatch', 'tag', 'release-1', 'false']],
+  ['a branch other than main', ['workflow_dispatch', 'branch', 'feature', 'false']],
+  ['a tag named main', ['workflow_dispatch', 'tag', 'main', 'false']]
+];
+
+for (const [label, args] of REFUSED) {
+  test(`the guard refuses a run on ${label}`, () => {
+    const { status, outputs } = guard(...args);
+
+    assert.strictEqual(status, 1);
+    assert.deepStrictEqual(outputs, {});
+  });
+}
 
 // A variable missing from the job env reaches the check as unset, so every run fails on it.
 test('the infra workflow passes each input from the secret of the same name', () => {

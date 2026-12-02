@@ -157,7 +157,16 @@ App settings are written as one whole collection. A deploy therefore removes any
 
 The workflow logs in as one of two managed identities per environment. The plan identity holds Reader and runs only what-ifs: pull requests and `what-if-only` runs, in GitHub environment `<env>-infra-plan`. The deploy identity runs deploys, in `<env>-infra`.
 
-The management group forbids granting Contributor, so the deploy identity holds custom roles instead. It may grant or revoke only the roles the templates name, and it joins only the subnet in `vnetSubnetId`. In prod it also holds a narrower role on `rg-demi-prod`, which holds the vault, `demi-audit-prod` and `demi-alerts-prod`.
+The management group forbids granting Contributor, so the deploy identity holds custom roles instead:
+
+| Role | Scope | What it allows |
+|---|---|---|
+| `eagle-analytics infra` | the environment's resource group | Deploy the resource types the templates use. No storage key or SAS actions: the storage account takes no shared key |
+| `eagle-analytics infra linked` | `rg-demi-prod`, prod only | Run the nested deployment there, and read the vault, `demi-audit-prod` and `demi-alerts-prod` |
+| `eagle-analytics infra role grants` | the resource group, and `demi-kv-prod` in prod | Grant or revoke only the roles the templates name, only to `analytics-identity-<env>` and `demi-identity-<env>` |
+| `eagle-analytics subnet join` | the `vnetSubnetId` subnet | Join the Function App to it |
+
+The role grants stay at resource-group scope in the environment's own group, because they land on the storage account, rule and workspace the first deploy creates. The script looks up `analytics-identity-<env>` and stops if it does not exist yet.
 
 `scripts/bootstrap-infra.sh` creates both identities, their roles and their federated credentials, once per environment. Run it with `--dry-run` first to read every write. It ends by listing the GitHub environments, secrets and variables to create.
 
@@ -170,7 +179,9 @@ bash scripts/bootstrap-infra.sh --env prod rg-eagle-public-prod
 |---|---|
 | `test-infra-plan` | none |
 | `test-infra` | `main` only |
-| `prod-infra-plan`, `prod-infra` | `v*` tags only |
+| `prod-infra-plan`, `prod-infra` | `v*` tags only, and required reviewers |
+
+Anyone who can push a `v*` tag can start a prod run. The repository therefore needs a tag ruleset on `v*` that lets only release maintainers create, update or delete those tags.
 
 Each of them holds secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `FRONT_DOOR_ID` and `BUDGET_CONTACT_EMAIL`, and variables `AZURE_SUBSCRIPTION_ID` and `AZURE_RESOURCE_GROUP`.
 

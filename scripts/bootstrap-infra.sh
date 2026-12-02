@@ -41,31 +41,40 @@ READER='acdd72a7-3385-48ef-bd42-f606fba81ae7'
 LOCATION='canadacentral'
 AZURE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../azure" && pwd)"
 
+# guid_set <guid>...: the {a, b} list an ABAC GuidEquals takes.
+guid_set() { local IFS=,; local s="$*"; echo "{${s//,/, }}"; }
+
 # Every role the templates grant. The deploy identity may grant or revoke only these.
 mapfile -t GRANTABLE < <(grep -rhoE "RoleId = '[0-9a-f-]{36}'" "$AZURE_DIR" | grep -oE '[0-9a-f-]{36}' | sort -u)
 [ "${#GRANTABLE[@]}" -gt 0 ] || { echo "no roleDefinitionId GUIDs found under ${AZURE_DIR}" >&2; exit 1; }
-GUIDS="$(IFS=,; echo "${GRANTABLE[*]}")"
-GUIDS="{${GUIDS//,/, }}"
-CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals ${GUIDS})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals ${GUIDS}))"
 
-# The subnet the Function App joins, and the other groups main.bicep reads or writes in (the vault,
-# demi-audit and the alert action group sit in rg-demi-prod in prod). Dummy inputs only let it compile.
+# Prod's vault, demi-audit and action group sit in rg-demi-prod, so the linked groups come from the
+# param file. Dummy inputs only let it compile.
 PARAMS_JSON=$(FRONT_DOOR_ID=bootstrap BUDGET_CONTACT_EMAIL=bootstrap \
   az bicep build-params --file "${AZURE_DIR}/main.${ENVIRONMENT}.bicepparam" --stdout)
-read -r SUBSCRIPTION SUBNET OTHER_GROUPS < <(python3 -c '
-import json, sys
+read -r SUBSCRIPTION SUBNET OTHER_GROUPS VAULT_ID ANALYTICS_IDENTITY DEMI_PRINCIPAL_ID < <(python3 -c '
+import json, re, sys
 p = {k: v.get("value") for k, v in json.loads(json.loads(sys.argv[1])["parametersJson"])["parameters"].items()}
+target = sys.argv[2]
 subnet = p["vnetSubnetId"]
 sub = subnet.split("/")[2]
 ids = [p[k] for k in ("eagleLogsWorkspaceId", "demiAuditWorkspaceId", "alertActionGroupId") if p.get(k)]
 if any(i.split("/")[2] != sub for i in ids):
     sys.exit("a linked resource is in another subscription than the subnet; this script covers one")
-groups = {i.split("/")[4] for i in ids} | ({p["keyVaultResourceGroup"]} if p.get("keyVaultResourceGroup") else set())
-other = sorted(g for g in groups if g.lower() != sys.argv[2].lower())
-print(sub, subnet, ",".join(other) or "-")' "$PARAMS_JSON" "$RESOURCE_GROUP")
+vault_rg = p.get("keyVaultResourceGroup") or target
+groups = {i.split("/")[4] for i in ids} | {vault_rg}
+other = sorted(g for g in groups if g.lower() != target.lower())
+vault = f"/subscriptions/{sub}/resourceGroups/{vault_rg}/providers/Microsoft.KeyVault/vaults/" + p["keyVaultName"]
+# main.bicep grants to the identity modules/identity.bicep creates, and to demiIdentityPrincipalId.
+name = re.search(r"name: \x27(analytics-identity-)\$\{environmentName\}\x27", open(sys.argv[3]).read())
+if not name:
+    sys.exit("modules/identity.bicep no longer names analytics-identity-<env>; update this script")
+print(sub, subnet, ",".join(other) or "-", vault, name.group(1) + p["environmentName"], p["demiIdentityPrincipalId"])' \
+  "$PARAMS_JSON" "$RESOURCE_GROUP" "${AZURE_DIR}/modules/identity.bicep")
 case "$SUBNET" in /subscriptions/*/subnets/*) ;; *) echo "vnetSubnetId is not a subnet id: ${SUBNET}" >&2; exit 1 ;; esac
 RG_ID="/subscriptions/${SUBSCRIPTION}/resourceGroups/${RESOURCE_GROUP}"
 NETWORK_RG_ID=$(cut -d/ -f1-5 <<<"$SUBNET")
+VAULT_RG_ID=$(cut -d/ -f1-5 <<<"$VAULT_ID")
 OTHER_RG_IDS=()
 if [ "$OTHER_GROUPS" != - ]; then
   IFS=, read -ra names <<<"$OTHER_GROUPS"
@@ -123,8 +132,8 @@ print(json.dumps({"properties": props}))' \
   done
 }
 
-# custom_role <key> <name> <description> <scope> <action>...: sets ROLE_GUID; a fixed id updates on rerun.
-# Role names are unique across the tenant, so each carries its scope's resource group.
+# custom_role <key> <name> <description> <scope> <action>...: sets ROLE_GUID; a fixed id updates on
+# rerun. An action starting with ! is a NotAction. Role names are unique across the tenant.
 custom_role() {
   local key=$1 name=$2 description=$3 scope=$4 body
   shift 4
@@ -132,22 +141,15 @@ custom_role() {
   body=$(python3 -c '
 import json, sys
 name, description, scope, *actions = sys.argv[1:]
+perms = {"actions": [a for a in actions if a[0] != "!"], "notActions": [a[1:] for a in actions if a[0] == "!"]}
 print(json.dumps({"properties": {"roleName": name, "type": "CustomRole", "description": description,
-    "permissions": [{"actions": actions, "notActions": []}], "assignableScopes": [scope]}}))' \
+    "permissions": [perms], "assignableScopes": [scope]}}))' \
     "$name" "$description" "$scope" "$@")
   run az rest --method put -o none --body "$body" \
     --url "https://management.azure.com${scope}/providers/Microsoft.Authorization/roleDefinitions/${ROLE_GUID}?api-version=2022-04-01"
 }
 
-ROLE_ASSIGNMENTS=(
-  'Microsoft.Authorization/roleAssignments/read'
-  'Microsoft.Authorization/roleAssignments/write'
-  'Microsoft.Authorization/roleAssignments/delete'
-)
-
-echo "grantable roles: ${GUIDS}"
-
-echo "[1/4] plan identity: Reader and a what-if role on ${RESOURCE_GROUP}"
+echo "[1/5] plan identity: Reader and a what-if role on ${RESOURCE_GROUP}"
 identity "$PLAN_IDENTITY" "$PLAN_ENV"
 PLAN_CLIENT_ID=$CLIENT_ID
 PLAN_PRINCIPAL_ID=$PRINCIPAL_ID
@@ -162,12 +164,12 @@ for other in "${OTHER_RG_IDS[@]}"; do
   assign "$other" "$READER" "$PLAN_PRINCIPAL_ID"
 done
 
-echo "[2/4] deploy identity: deploy role on ${RESOURCE_GROUP}, role grants limited to the list above"
+echo "[2/5] deploy identity: deploy role on ${RESOURCE_GROUP}"
 identity "$INFRA_IDENTITY" "$INFRA_ENV"
 INFRA_CLIENT_ID=$CLIENT_ID
 INFRA_PRINCIPAL_ID=$PRINCIPAL_ID
-# One provider per resource type azure/**/*.bicep deploys. No ManagedIdentity wildcard:
-# federatedIdentityCredentials/write on the group's other CI identities would escape this role.
+# One provider per resource type azure/**/*.bicep deploys. No ManagedIdentity wildcard: it holds
+# federatedIdentityCredentials/write. The storage account allows no shared key, so no key or SAS action.
 custom_role eagle-analytics-infra "eagle-analytics infra (${RESOURCE_GROUP})" \
   'Deploy azure/main.bicep from GitHub Actions.' "$RG_ID" \
   'Microsoft.Resources/deployments/*' \
@@ -182,26 +184,66 @@ custom_role eagle-analytics-infra "eagle-analytics infra (${RESOURCE_GROUP})" \
   'Microsoft.ManagedIdentity/userAssignedIdentities/read' \
   'Microsoft.ManagedIdentity/userAssignedIdentities/write' \
   'Microsoft.ManagedIdentity/userAssignedIdentities/assign/action' \
-  "${ROLE_ASSIGNMENTS[@]}"
-assign "$RG_ID" "$ROLE_GUID" "$INFRA_PRINCIPAL_ID" "$CONDITION"
+  '!Microsoft.Storage/storageAccounts/listkeys/action' \
+  '!Microsoft.Storage/storageAccounts/regeneratekey/action' \
+  '!Microsoft.Storage/storageAccounts/listAccountSas/action' \
+  '!Microsoft.Storage/storageAccounts/listServiceSas/action'
+assign "$RG_ID" "$ROLE_GUID" "$INFRA_PRINCIPAL_ID"
 
-echo "[3/4] deploy identity: linked resource groups"
+echo "[3/5] deploy identity: linked resource groups"
 [ "${#OTHER_RG_IDS[@]}" -gt 0 ] || echo "  none: every linked resource is in ${RESOURCE_GROUP}"
 # The vault grant deploys as a module into the vault's group; demi-audit and the action group are read.
 for other in "${OTHER_RG_IDS[@]}"; do
-  echo "  deploy role on ${other##*/}"
+  echo "  linked role on ${other##*/}"
   custom_role eagle-analytics-infra-linked "eagle-analytics infra linked (${other##*/})" \
     'Deploy the cross-group parts of eagle-analytics azure/main.bicep from GitHub Actions.' "$other" \
     'Microsoft.Resources/deployments/*' \
     'Microsoft.Resources/subscriptions/resourceGroups/read' \
     'Microsoft.OperationalInsights/workspaces/read' \
     'Microsoft.Insights/actionGroups/read' \
-    'Microsoft.KeyVault/vaults/read' \
-    "${ROLE_ASSIGNMENTS[@]}"
-  assign "$other" "$ROLE_GUID" "$INFRA_PRINCIPAL_ID" "$CONDITION"
+    'Microsoft.KeyVault/vaults/read'
+  assign "$other" "$ROLE_GUID" "$INFRA_PRINCIPAL_ID"
 done
 
-echo "[4/4] deploy identity: join ${SUBNET##*/}"
+echo "[4/5] deploy identity: role grants, only the template's roles to the template's principals"
+# The template grants only to the analytics identity it creates and to demi-identity-<env>.
+if [ "$DRY_RUN" = 1 ]; then
+  ANALYTICS_PRINCIPAL_ID="<${ANALYTICS_IDENTITY} principal-id>"
+else
+  ANALYTICS_PRINCIPAL_ID=$(az identity show --subscription "$SUBSCRIPTION" -g "$RESOURCE_GROUP" \
+    -n "$ANALYTICS_IDENTITY" --query principalId -o tsv 2>/dev/null) || ANALYTICS_PRINCIPAL_ID=''
+  if [ -z "$ANALYTICS_PRINCIPAL_ID" ]; then
+    echo "${ANALYTICS_IDENTITY} not found in ${RESOURCE_GROUP}. modules/identity.bicep creates it; create it" >&2
+    echo "first with: az identity create -g ${RESOURCE_GROUP} -n ${ANALYTICS_IDENTITY} -l ${LOCATION}" >&2
+    exit 1
+  fi
+  for id in "$ANALYTICS_PRINCIPAL_ID" "$DEMI_PRINCIPAL_ID"; do
+    case "$id" in "$PLAN_PRINCIPAL_ID"|"$INFRA_PRINCIPAL_ID")
+      echo "principal ${id} is a CI identity; the deploy identity must never grant to itself" >&2; exit 1 ;;
+    esac
+  done
+fi
+GUIDS=$(guid_set "${GRANTABLE[@]}")
+PRINCIPALS=$(guid_set "$ANALYTICS_PRINCIPAL_ID" "$DEMI_PRINCIPAL_ID")
+# Syntax as in Microsoft Learn, "Examples to delegate Azure role assignment management with conditions".
+CONDITION="((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR (@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals ${GUIDS} AND @Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals ${PRINCIPALS})) AND ((!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'})) OR (@Resource[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals ${GUIDS} AND @Resource[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals ${PRINCIPALS}))"
+echo "  condition: ${CONDITION}"
+# In the target group the grants land on the storage account, DCR and workspaces the first deploy
+# creates, so the scope is the group. Elsewhere the only grant is on the vault.
+GRANT_SCOPES=("$RG_ID")
+[ "${VAULT_RG_ID,,}" = "${RG_ID,,}" ] || GRANT_SCOPES+=("$VAULT_ID")
+for scope in "${GRANT_SCOPES[@]}"; do
+  group_id=$(cut -d/ -f1-5 <<<"$scope")
+  echo "  role grants at ${scope}"
+  custom_role eagle-analytics-infra-grants "eagle-analytics infra role grants (${group_id##*/})" \
+    'Grant the roles azure/main.bicep names to the identities it names.' "$group_id" \
+    'Microsoft.Authorization/roleAssignments/read' \
+    'Microsoft.Authorization/roleAssignments/write' \
+    'Microsoft.Authorization/roleAssignments/delete'
+  assign "$scope" "$ROLE_GUID" "$INFRA_PRINCIPAL_ID" "$CONDITION"
+done
+
+echo "[5/5] deploy identity: join ${SUBNET##*/}"
 # A custom role is defined no lower than a resource group, so it lives on the networking group and is
 # assigned on the subnet only.
 custom_role eagle-analytics-subnet-join "eagle-analytics subnet join (${NETWORK_RG_ID##*/})" \
@@ -215,7 +257,7 @@ if [ "$DRY_RUN" = 1 ]; then TENANT_ID='<tenant-id>'; else
 fi
 
 if [ "$ENVIRONMENT" = prod ]; then
-  PLAN_POLICY='v* tags only' INFRA_POLICY='v* tags only'
+  PLAN_POLICY='v* tags only, required reviewers' INFRA_POLICY='v* tags only, required reviewers'
 else
   PLAN_POLICY='none' INFRA_POLICY='main branch only'
 fi
@@ -229,8 +271,10 @@ Create on GitHub ${REPO} (not done here):
   environment ${PLAN_ENV}   deployment policy: ${PLAN_POLICY}
   environment ${INFRA_ENV}   deployment policy: ${INFRA_POLICY}
 OUT
+# Whoever can push a v* tag can run as the prod identities; reviewers and the ruleset gate that.
 if [ "$ENVIRONMENT" = prod ]; then
   echo "  environment prod   add deployment policy: v* tags only (it has none)"
+  echo "  repository tag ruleset on v*: only release maintainers create, update or delete these tags"
 fi
 cat <<OUT
   on both, secrets:   AZURE_CLIENT_ID (that environment's identity), AZURE_TENANT_ID, FRONT_DOOR_ID,
