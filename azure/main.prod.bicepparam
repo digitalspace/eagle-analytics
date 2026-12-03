@@ -1,6 +1,6 @@
 using './main.bicep'
 
-// Production: rg-eagle-public-prod in c4b0a8-prod. Read the what-if before a live deploy; deploy,
+// Production: rg-eagle-public-prod in c4b0a8-prod. Deployed by .github/workflows/infra.yaml on a v* tag;
 // Front Door id lookup and the hand-made reader grant: README "The estate".
 
 param environmentName = 'prod'
@@ -13,8 +13,8 @@ param demiIdentityPrincipalId = '7d904cf2-2918-4a54-bbb4-acdf27c55e8b'
 // one the dropped-rows alert can query. Same group, so the template grants reader.
 param eagleLogsWorkspaceId = '/subscriptions/be5924ac-1083-4a1b-be92-7b444882cfd9/resourceGroups/rg-eagle-public-prod/providers/Microsoft.OperationalInsights/workspaces/eagle-public-logs-prod'
 
-// In rg-demi-prod: the deployer needs read on it, and Log Analytics Reader is granted by hand (README
-// "The estate"). Until then the audit viewer's DemiAudit_CL union returns 403.
+// In rg-demi-prod: scripts/bootstrap-infra.sh gives the deployer read on it, and Log Analytics Reader is
+// granted by hand (README "The estate"). Until then the audit viewer's DemiAudit_CL union returns 403.
 param demiAuditWorkspaceId = '/subscriptions/be5924ac-1083-4a1b-be92-7b444882cfd9/resourceGroups/rg-demi-prod/providers/Microsoft.OperationalInsights/workspaces/demi-audit-prod'
 
 // eagle-public-insights-prod, not eagle-insights-prod: prod names it after the app, test does not.

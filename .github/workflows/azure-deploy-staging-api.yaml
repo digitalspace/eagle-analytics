@@ -1,4 +1,4 @@
-# Application only; the estate deploys by hand with `scripts/deploy-infra.sh` (README "Deploy").
+# Application only; the estate deploys from `.github/workflows/infra.yaml` (README "Deploy").
 
 name: Deploy analytics to Azure staging
 

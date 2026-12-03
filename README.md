@@ -132,20 +132,60 @@ never written into one.
 
 ## Deploy
 
-Infrastructure and application deploy separately, and only the application deploys from CI.
+Infrastructure and application deploy from separate workflows.
 
 | When | What runs |
 |---|---|
 | Pull request | `.github/workflows/pr.yaml` — lint and test, the client package, `az bicep build` |
-| Push to `main` | `.github/workflows/azure-deploy-staging-api.yaml` — the Function on test |
+| Pull request that touches `azure/**` | `.github/workflows/infra.yaml` — a what-if on test |
+| Push to `main` | `.github/workflows/azure-deploy-staging-api.yaml` — the Function on test; `infra.yaml` deploys the estate to test when `azure/**` changed |
 | Release | `.github/workflows/azure-deploy-prod.yaml`, dispatch only, with a tag verified on test |
-| Estate change | `bash scripts/deploy-infra.sh <test\|prod>`, by hand |
+| Estate release | `.github/workflows/infra.yaml`, dispatch only: a `v*` tag deploys prod, `main` deploys test |
 
 ### The estate
 
-`scripts/deploy-infra.sh` runs from an operator login, never from CI. The management group forbids granting Contributor to anyone. A CI identity therefore cannot hold the rights an ARM deployment of this group needs.
+`.github/workflows/infra.yaml` deploys `azure/main.bicep`. Every run writes the what-if to the job summary as change types and property paths, never values. A deploy also writes the `eventsDcrEndpoint` and `eventsDcrImmutableId` outputs there, which eagle-demi's audit writer settings need.
 
-The script needs `FRONT_DOOR_ID` and `BUDGET_CONTACT_EMAIL` exported in that shell, and `CONFIRM_PROD=yes` for a live prod deploy. The param files read both with no fallback, so a missing export fails the Bicep build instead of blanking a live app setting. The script also refuses a value with whitespace or a literal backslash-n. `export X="$(…)"` and `echo` without `-n` leave those behind, and the app settings take them verbatim.
+To deploy prod, run the workflow on a `v*` tag with the `what-if-only` input set. Read the summary, then run it again on the same tag without the input:
+
+```
+gh workflow run infra.yaml -R digitalspace/eagle-analytics --ref v1.2.3 -f what-if-only=true
+gh workflow run infra.yaml -R digitalspace/eagle-analytics --ref v1.2.3
+```
+
+App settings are written as one whole collection. A deploy therefore removes any setting added by hand on the Function App, on test after every merge that touches `azure/**`.
+
+The workflow logs in as one of two managed identities per environment. The plan identity holds Reader and runs only what-ifs: pull requests and `what-if-only` runs, in GitHub environment `<env>-infra-plan`. The deploy identity runs deploys, in `<env>-infra`.
+
+The management group forbids granting Contributor, so the deploy identity holds custom roles instead:
+
+| Role | Scope | What it allows |
+|---|---|---|
+| `eagle-analytics infra` | the environment's resource group | Deploy the resource types the templates use. No storage key or SAS actions: the storage account takes no shared key |
+| `eagle-analytics infra linked` | `rg-demi-prod`, prod only | Run the nested deployment there, and read the vault, `demi-audit-prod` and `demi-alerts-prod` |
+| `eagle-analytics infra role grants` | the resource group, and `demi-kv-prod` in prod | Grant or revoke only the roles the templates name, only to `analytics-identity-<env>` and `demi-identity-<env>` |
+| `eagle-analytics subnet join` | the `vnetSubnetId` subnet | Join the Function App to it |
+
+The role grants stay at resource-group scope in the environment's own group, because they land on the storage account, rule and workspace the first deploy creates. The script looks up `analytics-identity-<env>` and stops if it does not exist yet.
+
+`scripts/bootstrap-infra.sh` creates both identities, their roles and their federated credentials, once per environment. Run it with `--dry-run` first to read every write. It ends by listing the GitHub environments, secrets and variables to create.
+
+```
+bash scripts/bootstrap-infra.sh --dry-run --env test c4b0a8-test-rg
+bash scripts/bootstrap-infra.sh --env prod rg-eagle-public-prod
+```
+
+| GitHub environment | Deployment policy |
+|---|---|
+| `test-infra-plan` | none |
+| `test-infra` | `main` only |
+| `prod-infra-plan`, `prod-infra` | `v*` tags only, and required reviewers |
+
+Anyone who can push a `v*` tag can start a prod run. The repository therefore needs a tag ruleset on `v*` that lets only release maintainers create, update or delete those tags.
+
+Each of them holds secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `FRONT_DOOR_ID` and `BUDGET_CONTACT_EMAIL`, and variables `AZURE_SUBSCRIPTION_ID` and `AZURE_RESOURCE_GROUP`.
+
+The param files read `FRONT_DOOR_ID` and `BUDGET_CONTACT_EMAIL` with no fallback. A missing secret fails the Bicep build instead of blanking a live app setting. The workflow first runs `scripts/check-infra-inputs.sh`, which refuses a value with whitespace or a literal backslash-n, because the app settings take it verbatim.
 
 Read `FRONT_DOOR_ID` from the environment's Front Door profile. Keep it out of the repo: it decides whether `X-Azure-SocketIP` is trusted, so a caller who knows it can choose its own client address.
 
@@ -179,7 +219,7 @@ Both values rotate on their own once the eagle-demi secret rotator Function, `de
 
 No restart is needed.
 
-The operator also needs read on `demi-audit-<env>`, whose customer id the template reads at deploy time. In production that workspace lives in `rg-demi-prod`, and a resource-group deployment cannot assign a role outside its own group. Grant Log Analytics Reader on it to the analytics identity by hand, once:
+The template does not grant the analytics identity read on `demi-audit-<env>` when that workspace is in another group. In production it lives in `rg-demi-prod`. Grant Log Analytics Reader on it to the analytics identity by hand, once:
 
 ```
 az role assignment create --role "Log Analytics Reader" \
@@ -196,11 +236,11 @@ CI authenticates as the user-assigned managed identity `analytics-cicd-<env>` th
 
 | | |
 |---|---|
-| Federated credential | issuer `https://token.actions.githubusercontent.com`, subject `repo:digitalspace/eagle-analytics:environment:<env>`, audience `api://AzureADTokenExchange` |
+| Federated credential | issuer `https://token.actions.githubusercontent.com`, subject `repo:digitalspace@59700526/eagle-analytics@1358723792:environment:<env>`, audience `api://AzureADTokenExchange` |
 | RBAC | Website Contributor on `analytics-api-fc-<env>` **individually**, plus Storage Blob Data Contributor and Storage Account Contributor on the Function's storage account. Nothing at resource-group scope |
 | Config | Secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `MAXMIND_LICENSE_KEY`; variables `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_STORAGE_ACCOUNT`. All on the GitHub environment, nothing at repository scope |
 
-The template does not know the CI identity, so it cannot make those assignments. Grant them by hand after the first `./scripts/deploy-infra.sh <env> --live`, once the app and the account exist.
+The template does not know the CI identity, so it cannot make those assignments. Grant them by hand after the first infra deploy to that environment, once the app and the account exist.
 
 A Bicep-only change triggers no app deploy. Publish the first build by hand; every later push to `main` that touches the application publishes onto the settings the infra deploy wrote:
 
@@ -208,7 +248,7 @@ A Bicep-only change triggers no app deploy. Publish the first build by hand; eve
 gh workflow run azure-deploy-staging-api.yaml -R digitalspace/eagle-analytics --ref main
 ```
 
-Declaring `environment:` in a workflow changes the OIDC subject claim to `repo:digitalspace/eagle-analytics:environment:<env>`. The subject is the whole contract: rename the environment and Azure Login fails with `AADSTS700213`. Create the credential for the new subject before renaming, prove a deploy green, and only then remove the old one.
+Declaring `environment:` in a workflow changes the OIDC subject claim to `repo:digitalspace@59700526/eagle-analytics@1358723792:environment:<env>`, org and repo ids included. The subject is the whole contract: rename the environment and Azure Login fails with `AADSTS700213`. Create the credential for the new subject before renaming, prove a deploy green, and only then remove the old one.
 
 `.github/workflows/refresh-geoip.yaml` authenticates as the same identity and uploads to the `geoip` container on that storage account, so the same two storage roles cover it. It needs `MAXMIND_LICENSE_KEY` and `AZURE_STORAGE_ACCOUNT` on the environment. The account is named rather than looked up by resource group, because the identity holds nothing at that scope and the name carries a uniqueString suffix.
 
